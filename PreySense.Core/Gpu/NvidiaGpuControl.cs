@@ -13,21 +13,26 @@ using PreySense;
 
 namespace PreySense.Gpu
 {
-    public partial class NvidiaGpuControl : IGpuClockTuning, IDisposable
+    public partial class NvidiaGpuControl : IDisposable
     {
         private static readonly Lazy<NvidiaGpuControl> SharedLazy = new(() => new NvidiaGpuControl(), true);
         public static NvidiaGpuControl Shared => SharedLazy.Value;
 
         private PhysicalGPU? _internalGpu;
+        private long _lastSelfRefreshTicks;
+        private static readonly long SelfRefreshCooldownTicks = Stopwatch.Frequency * 2;
 
         public NvidiaGpuControl()
         {
             Volatile.Write(ref _internalGpu, GetInternalDiscreteGpu());
         }
 
-        public void RefreshDevice() => Volatile.Write(ref _internalGpu, GetInternalDiscreteGpu());
+        public void RefreshDevice()
+        {
+            PreySense.Helpers.DeviceHelper.InvalidateDisplayDevicePowerStateCache();
+            Volatile.Write(ref _internalGpu, GetInternalDiscreteGpu());
+        }
         public bool IsValid => Volatile.Read(ref _internalGpu) != null;
-        public bool IsNvidia => IsValid;
         public string FullName => Volatile.Read(ref _internalGpu)?.FullName ?? "NVIDIA GPU";
 
         private static bool verboseLog = false;
@@ -60,18 +65,16 @@ namespace PreySense.Gpu
             }
         }
 
-        /// <summary>
-        /// True when something other than this process is using the discrete GPU.
-        /// A powered-off or idle GPU is left in D3/RTD3: NVML is released and not opened.
-        /// </summary>
-        public bool IsDiscreteGpuInUse()
+        private bool TryRateLimitedRefresh()
         {
-            bool inUse = GetGpuState(out var perfState) == GpuState.Active
-                && (!IsIdlePerformanceState(perfState) || HasUserGpuClient());
-            if (!inUse)
-                NvmlHelper.Shutdown();
-
-            return inUse;
+            long now = Stopwatch.GetTimestamp();
+            long prev = Volatile.Read(ref _lastSelfRefreshTicks);
+            if (prev != 0 && now - prev < SelfRefreshCooldownTicks)
+                return false;
+            if (Interlocked.CompareExchange(ref _lastSelfRefreshTicks, now, prev) != prev)
+                return false;
+            RefreshDevice();
+            return IsValid;
         }
 
         private static bool IsIdlePerformanceState(PerformanceStateId state)
@@ -107,18 +110,6 @@ namespace PreySense.Gpu
             }
         }
 
-        public int? ReadCurrentTemperature(bool log = false)
-        {
-            if (PreySense.Helpers.DeviceHelper.GetDisplayDevicePowerState("VEN_10DE") != 1) return null;
-            if (GetGpuState(out var perfState) != GpuState.Active) return null;
-            if (IsIdlePerformanceState(perfState) && !HasUserGpuClient())
-            {
-                NvmlHelper.Shutdown();
-                return null;
-            }
-            return ReadAwakeTemperature(log);
-        }
-
         private int? ReadAwakeTemperature(bool log = false)
         {
             var gpu = Volatile.Read(ref _internalGpu);
@@ -128,8 +119,15 @@ namespace PreySense.Gpu
                 var thermalSettings = GPUApi.GetThermalSettings(gpu.Handle);
                 if (thermalSettings.Sensors is null) return null;
 
-                IThermalSensor? gpuSensor = thermalSettings.Sensors
-                    .FirstOrDefault(s => s.Target == ThermalSettingsTarget.GPU);
+                IThermalSensor? gpuSensor = null;
+                foreach (var sensor in thermalSettings.Sensors)
+                {
+                    if (sensor.Target == ThermalSettingsTarget.GPU)
+                    {
+                        gpuSensor = sensor;
+                        break;
+                    }
+                }
 
                 if (log || verboseLog) AppLogger.Log($"GPU Temp: {gpuSensor?.CurrentTemperature}C");
                 return gpuSensor?.CurrentTemperature;
@@ -228,9 +226,6 @@ namespace PreySense.Gpu
 
         private static PhysicalGPU? GetInternalDiscreteGpu()
         {
-            // Lite mode: never initialize NVAPI or enumerate the NVIDIA GPU, so every NVAPI/NVML
-            // path in this class (telemetry, clock-tuning discovery when the tuning window opens)
-            // sees "no GPU" and returns without touching the driver.
             if (DiagSwitches.Has("gpu")) return null;
             try
             {
@@ -265,7 +260,10 @@ namespace PreySense.Gpu
             }
             if (!Wants(TelemetryMetrics.GpuPower | TelemetryMetrics.GpuMemory | TelemetryMetrics.GpuMemoryClock | TelemetryMetrics.GpuThrottleReasons | TelemetryMetrics.GpuPowerLimit))
                 NvmlHelper.Shutdown();
-            if (GetGpuState(out var performanceState) != GpuState.Active)
+            var state = GetGpuState(out var performanceState);
+            if (state == GpuState.Off && TryRateLimitedRefresh())
+                state = GetGpuState(out performanceState);
+            if (state != GpuState.Active)
             {
                 NvmlHelper.Shutdown();
                 return default;
@@ -346,14 +344,14 @@ namespace PreySense.Gpu
             return NvmlHelper.GetMemoryInfo();
         }
 
-        /// <summary>NVAPI current graphics clock in kHz, rounded like mVolt's RTSS display.</summary>
+        /// <summary>NVAPI current graphics clock in kHz.</summary>
         private int? GetGpuActiveClock(bool stateChecked)
         {
             var gpu = Volatile.Read(ref _internalGpu);
             if (gpu is null || (!stateChecked && GetGpuState() != GpuState.Active)) return null;
             try
             {
-                // Verified mVolt call: 0x14022786C, NV_GPU_CLOCK_FREQUENCIES_V2 (0x20108), type 0.
+                // NV_GPU_CLOCK_FREQUENCIES_V2 (0x20108), type 0 (CurrentClock).
                 var clock = GPUApi.GetAllClockFrequencies(gpu.Handle,
                     new ClockFrequenciesV2(ClockType.CurrentClock)).GraphicsClock;
                 return GpuClockReading.FromKilohertz(clock.IsPresent, clock.Frequency);
