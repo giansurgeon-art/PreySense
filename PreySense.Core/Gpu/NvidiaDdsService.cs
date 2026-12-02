@@ -333,6 +333,25 @@ namespace PreySense.Gpu
             }
         }
 
+        // Verified against NVIDIA App nvcpl.dll 8.17.15.5527's exception-to-result mapping.
+        // Keep the raw code: this private API's mappings can change between versions.
+        internal static string DescribeStatusReadFailure(int result) => result switch
+        {
+            1 => "general NVIDIA API failure",
+            9 => "access denied in NVIDIA API",
+            _ => "unclassified NVIDIA API failure"
+        };
+
+        public bool HasBlockingApps()
+        {
+            lock (_syncLock)
+            {
+                using var session = OpenSessionLocked();
+                if (session == null) return false;
+                return HasBlockingAppsLocked(session);
+            }
+        }
+
         private static bool HasBlockingAppsLocked(Session session)
         {
             if (session.GetSetting == null) return false;
