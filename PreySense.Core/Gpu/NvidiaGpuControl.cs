@@ -226,6 +226,7 @@ namespace PreySense.Gpu
 
         private static PhysicalGPU? GetInternalDiscreteGpu()
         {
+            if (DiagSwitches.Has("gpu")) return null;
             try
             {
                 return PhysicalGPU
