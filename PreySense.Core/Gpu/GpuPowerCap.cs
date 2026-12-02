@@ -27,6 +27,7 @@ public sealed class GpuPowerCap
 
     public GpuPowerCapState Read()
     {
+        if (PreySense.DiagSwitches.Has("gpu")) throw new InvalidOperationException("GPU power cap is disabled in lite mode.");
         using var transport = new NativeRuntimeTransport(authorizedExperiment: true);
         using var timeout = new CancellationTokenSource(OperationTimeout);
         return ToState(transport.ReadAsync(null, timeout.Token).GetAwaiter().GetResult(), managedCap: false);
@@ -45,6 +46,7 @@ public sealed class GpuPowerCap
 
     public GpuPowerCapState Apply(int watts, Action<GpuPowerCapState>? onLimitsRead = null, GpuPowerCapState? owned = null)
     {
+        if (PreySense.DiagSwitches.Has("gpu")) throw new InvalidOperationException("GPU power cap is disabled in lite mode.");
         using var transport = new NativeRuntimeTransport(authorizedExperiment: true);
         using var timeout = new CancellationTokenSource(OperationTimeout);
         var client = CreateClient(transport);
@@ -61,6 +63,7 @@ public sealed class GpuPowerCap
 
     public void Release(GpuPowerCapState? owned = null)
     {
+        if (PreySense.DiagSwitches.Has("gpu")) return;
         _ = owned;
         using var transport = new NativeRuntimeTransport(authorizedExperiment: true);
         using var timeout = new CancellationTokenSource(OperationTimeout);
