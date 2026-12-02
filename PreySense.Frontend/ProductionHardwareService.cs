@@ -1,0 +1,636 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using PreySense.Battery;
+using PreySense.Core.Services;
+using PreySense.Gpu;
+using PreySense.Helpers;
+using PreySense.Mode;
+using PreySense.Rgb;
+
+namespace PreySense.Frontend.Services
+{
+    public sealed class ProductionHardwareService : IHardwareService, ITelemetrySources, IExtendedLightingHardware, IDisposable
+    {
+        private readonly WmiController _wmi;
+        private readonly BatteryPowerReader _batteryPowerReader = new();
+        private readonly Lazy<CustomLightingEffectsEngine> _lightingEngine;
+        private readonly Lazy<int?> _memorySpeed = new(ReadMemorySpeed);
+        private readonly object _lightingDiscoveryGate = new();
+        private Task? _lightingDiscoveryTask;
+        private volatile bool _lightingDiscoveryCompleted;
+        private volatile bool _lightingDiscoveryStarted;
+        private volatile bool _isRgbAvailable;
+        private int _kbdTimeoutSeconds;
+
+        public event EventHandler<byte>? PowerModeChanged;
+        public event EventHandler? CapabilitiesChanged;
+
+        public byte CurrentPowerMode
+        {
+            get
+            {
+                if (_wmi.TryGetPowerProfile(out byte mode))
+                    return mode;
+                return byte.MaxValue; // Unavailable, never claim a hardware mode.
+            }
+        }
+
+        private NvidiaGpuControl Gpu => NvidiaGpuControl.Shared;
+        public bool TryGetPowerMode(out byte mode) => _wmi.TryGetPowerProfile(out mode);
+        public CustomLightingEffectsEngine LightingEngine => _lightingEngine.Value;
+        public WmiController Wmi => _wmi;
+
+        public ProductionHardwareService()
+        {
+            _wmi = new WmiController();
+            _lightingEngine = new Lazy<CustomLightingEffectsEngine>(() =>
+            {
+                var engine = new CustomLightingEffectsEngine(_wmi);
+                engine.SetIdleTimeoutSeconds(_kbdTimeoutSeconds);
+                _wmi.AttachLightingEngine(engine);
+                return engine;
+            }, true);
+            // Force attach before any WMI lighting path can lazy-create a second engine.
+            _ = LightingEngine;
+            // Probe hardwired lighting capabilities asynchronously without blocking startup or instantiating UI.
+            _ = EnsureLightingCapabilitiesDiscoveredAsync();
+            TelemetryCoordinator.ConfigureMetricSampler(SampleTelemetrySnapshot);
+        }
+
+        public PowerSourceKind GetPowerSource() => _wmi.ReadPowerSource();
+
+        private PreySense.Core.Hardware.EcThermalTelemetry? _cycleEcThermal;
+        private bool _cycleEcThermalResolved;
+        private PreySense.Core.Hardware.EcPowerInletTelemetry? _latestPowerInlet;
+
+        internal PreySense.Core.Hardware.EcPowerInletTelemetry? LatestPowerInlet => _latestPowerInlet;
+        internal PreySense.Core.Hardware.EcPowerInletTelemetry? ReadPowerInletTelemetry()
+        {
+            var next = PreySense.Core.Hardware.EcDiagnosticsReader.TryReadPowerInletTelemetry(
+                    PreySense.Core.Hardware.CpuDriverRuntime.Backend,
+                    GetSystemModelCached(),
+                    out var telemetry)
+                && telemetry.Supported
+                ? telemetry
+                : (PreySense.Core.Hardware.EcPowerInletTelemetry?)null;
+            _latestPowerInlet = next;
+            return next;
+        }
+
+        private TelemetrySnapshot SampleTelemetrySnapshot(TelemetryMetrics requested, bool fanOnly)
+        {
+            // One Direct EC thermal pass per telemetry cycle, shared by temp + RPM consumers.
+            _cycleEcThermal = null;
+            _cycleEcThermalResolved = false;
+            if ((requested & TelemetryMetrics.BatteryPower) != 0)
+                _ = ReadPowerInletTelemetry();
+            var snapshot = TelemetryCollector.Read(requested, this, fanOnly);
+
+            // NVIDIA remains preferred for GPU °C; overlay EC GTMP only when NVAPI had no reading
+            // and the coherent Direct EC snapshot already gated on VGAF.
+            if ((requested & TelemetryMetrics.GpuTemperature) != 0 && snapshot.GpuTemp is null)
+            {
+                var gtmp = PreySense.Core.Hardware.EcThermalTelemetrySelection.PreferGpuTemperature(
+                    null, GetCycleEcThermal());
+                if (gtmp is int ecGpu)
+                    snapshot = snapshot with { GpuTemp = ecGpu };
+            }
+
+            return snapshot with { NativeFanStage = _cycleEcThermal?.FanStage };
+        }
+
+        private PreySense.Core.Hardware.EcThermalTelemetry? GetCycleEcThermal()
+        {
+            if (_cycleEcThermalResolved)
+                return _cycleEcThermal;
+
+            _cycleEcThermalResolved = true;
+            if (PreySense.Core.Hardware.EcDiagnosticsReader.TryReadThermalTelemetryEram(
+                    PreySense.Core.Hardware.CpuDriverRuntime.Backend,
+                    GetSystemModelCached(),
+                    out var thermal))
+            {
+                _cycleEcThermal = thermal;
+                System.Threading.Interlocked.Increment(ref TelemetryInstrumentation.EcThermalReadCount);
+            }
+            return _cycleEcThermal;
+        }
+
+        CpuTelemetrySnapshot? ITelemetrySources.ReadCpuUsage() => CpuUsageMonitor.GetSnapshot(aggregateOnly: true);
+        int? ITelemetrySources.ReadCpuTemperature()
+        {
+            // Prefer EC CTMP on verified Predator ERAM so Dashboard/overlay/Software fans
+            // follow the same sensor Firmware uses. Fall back to MSR package temperature.
+            return GetCycleEcThermal()?.CpuTempC
+                ?? PreySense.Core.Hardware.CpuDriverRuntime.Telemetry?.ReadPackageTemperature();
+        }
+        float? ITelemetrySources.ReadCpuVoltage() => PreySense.Core.Hardware.CpuDriverRuntime.Telemetry?.ReadCoreVoltageVid();
+        float? ITelemetrySources.ReadCpuPower() => PreySense.Core.Hardware.CpuDriverRuntime.Telemetry?.ReadPackagePowerWatts();
+        ulong? ITelemetrySources.ReadCpuThrottleReasons() => PreySense.Core.Hardware.CpuDriverRuntime.Telemetry?.ReadPackageThrottleReasons();
+        int? ITelemetrySources.ReadRamSpeed() => _memorySpeed.Value;
+        string? ITelemetrySources.ReadDisplayGpuName() => DisplayManager.GetPrimaryDisplayGpuName();
+        BatteryPowerReading? ITelemetrySources.ReadBatteryPower() => _batteryPowerReader.Read();
+        double? ITelemetrySources.ReadBatteryTemperatureC() =>
+            PreySense.Core.Hardware.EcDiagnosticsReader.TryReadBatteryTemperatureC(PreySense.Core.Hardware.CpuDriverRuntime.Backend, GetSystemModelCached());
+        bool? ITelemetrySources.ReadHybridPowerThrottled() =>
+            PreySense.Core.Hardware.EcDiagnosticsReader.TryReadHybridPowerThrottled(PreySense.Core.Hardware.CpuDriverRuntime.Backend, GetSystemModelCached());
+
+        private string? _cachedSystemModel;
+        private string GetSystemModelCached()
+        {
+            if (_cachedSystemModel is not null) return _cachedSystemModel;
+            try
+            {
+                using var searcher = new System.Management.ManagementObjectSearcher("SELECT Model FROM Win32_ComputerSystem");
+                foreach (var obj in searcher.Get())
+                {
+                    _cachedSystemModel = obj["Model"]?.ToString() ?? string.Empty;
+                    break;
+                }
+            }
+            catch { }
+            return _cachedSystemModel ??= string.Empty;
+        }
+        NvidiaGpuControl.Metrics ITelemetrySources.ReadGpu(TelemetryMetrics metrics)
+        {
+            if (DiagSwitches.Has("gpu")) return default;
+            // Read Windows' cached power data before touching NVAPI/NVML or even
+            // constructing the GPU client. Missing/asleep adapters remain asleep.
+            if (DeviceHelper.GetDisplayDevicePowerState("VEN_10DE") != 1)
+            {
+                NvmlHelper.Shutdown();
+                return default;
+            }
+            return Gpu.ReadMetrics(metrics);
+        }
+
+        CpuClockSnapshot ITelemetrySources.ReadCpuClockSnapshot(TelemetryMetrics requested) => ReadDriverClocks(requested);
+
+        private static CpuClockSnapshot ReadDriverClocks(TelemetryMetrics requested)
+        {
+            bool active = (requested & TelemetryMetrics.CpuClock) != 0;
+            bool effective = (requested & TelemetryMetrics.CpuEffectiveClock) != 0;
+            if (!active && !effective) return default;
+            var sample = PreySense.Core.Hardware.CpuDriverRuntime.Telemetry?.SampleTopologyClocks(includeEffective: effective);
+            if (sample is not { } clocks) return default;
+            static int? Max(int? a, int? b) => a.HasValue && b.HasValue ? Math.Max(a.Value, b.Value) : a ?? b;
+            return new(active ? clocks.PCoreActiveMhz : null, active ? clocks.ECoreActiveMhz : null,
+                active ? Max(clocks.PCoreActiveMhz, clocks.ECoreActiveMhz) : null,
+                effective ? Max(clocks.PCoreEffectiveMhz, clocks.ECoreEffectiveMhz) : null);
+        }
+
+        (int? Performance, int? Efficiency) ITelemetrySources.ReadCpuClocks()
+        {
+            var clocks = ReadDriverClocks(TelemetryMetrics.CpuClock);
+            return (clocks.PerformanceMhz, clocks.EfficiencyMhz);
+        }
+
+        (int? ActiveMhz, int? EffectiveMhz) ITelemetrySources.ReadCpuActiveEffectiveClocks()
+        {
+            var clocks = ReadDriverClocks(TelemetryMetrics.CpuClock | TelemetryMetrics.CpuEffectiveClock);
+            return (clocks.ActiveMhz, clocks.EffectiveMhz);
+        }
+
+        (int? Pl1Watts, int? Pl2Watts) ITelemetrySources.ReadCpuPowerLimits()
+        {
+            var backend = PreySense.Core.Hardware.CpuDriverRuntime.Backend;
+            var controller = PreySense.Core.Hardware.CpuDriverRuntime.PowerLimits;
+            if (backend is null || controller is null || !backend.TryReadMchbar(out ulong mchbar))
+                return default;
+
+            var snap = controller.ReadMmioPowerLimits(mchbar);
+            if (snap is not { Success: true })
+                return default;
+
+            return (snap.Pl1Watts > 0 ? snap.Pl1Watts : null, snap.Pl2Watts > 0 ? snap.Pl2Watts : null);
+        }
+
+        (int? Percent, int? UsedMb) ITelemetrySources.ReadRamUsage()
+        {
+            var memory = SystemMemoryMonitor.GetMemoryInfo();
+            return (memory?.UsedPercent, memory?.UsedMb);
+        }
+
+        (int? Cpu, int? Gpu) ITelemetrySources.ReadFanRpms(bool cpu, bool gpu)
+        {
+            // Prefer coherent Direct EC RPMs; call GetGamingSysInfo only for missing channels.
+            var selection = PreySense.Core.Hardware.EcThermalTelemetrySelection.PreferFanRpms(
+                GetCycleEcThermal(),
+                cpu,
+                gpu,
+                (needCpu, needGpu) =>
+                {
+                    System.Threading.Interlocked.Increment(ref TelemetryInstrumentation.WmiFanTelemetryFallbackCount);
+                    var fans = _wmi.ReadThermalSensors(
+                        includeTemperatures: false,
+                        readCpuRpm: needCpu,
+                        readGpuRpm: needGpu);
+                    return (
+                        needCpu && fans.CpuRpm >= 0 ? fans.CpuRpm : null,
+                        needGpu && fans.GpuRpm >= 0 ? fans.GpuRpm : null);
+                });
+            return (selection.CpuRpm, selection.GpuRpm);
+        }
+
+        private static int? ReadMemorySpeed()
+        {
+            try
+            {
+                using var searcher = new System.Management.ManagementObjectSearcher("SELECT ConfiguredClockSpeed FROM Win32_PhysicalMemory");
+                using var results = searcher.Get();
+                foreach (System.Management.ManagementObject module in results)
+                {
+                    using (module)
+                        if (module["ConfiguredClockSpeed"] is uint speed && speed > 0) return (int)speed;
+                }
+            }
+            catch (System.Management.ManagementException) { }
+            return null;
+        }
+
+
+        public void RefreshGpuAdapter() => NvidiaGpuControl.Shared.RefreshDevice();
+        public bool TryRefreshGpuAdapter()
+        {
+            NvidiaGpuControl.Shared.RefreshDevice();
+            return NvidiaGpuControl.Shared.IsValid;
+        }
+        public bool? ReadNvidiaDisplayDisabled() => DeviceHelper.ReadNvidiaDisplayDisabled();
+        public bool SetNvidiaDisplayEnabled(bool enabled) => DeviceHelper.SetNvidiaDisplayEnabled(enabled);
+
+        public bool SetPowerMode(byte mode)
+        {
+            bool ok = _wmi.SetPowerMode(mode);
+            if (ok)
+            {
+                PowerModeChanged?.Invoke(this, mode);
+            }
+            return ok;
+        }
+
+        public bool SetFanMode(byte cpuMode, byte gpuMode)
+        {
+            return _wmi.SetFanControl(cpuMode);
+        }
+
+        private readonly object _directEcGate = new();
+        private PreySense.Core.Hardware.PreySenseDriverBackend? _cachedDirectEcBackend;
+        private bool? _cachedDirectEcSupport;
+        private string _activeFanBoostTransport = "WMI Boost";
+
+        public bool IsDirectEcBoostSupported
+        {
+            get
+            {
+                var backend = PreySense.Core.Hardware.CpuDriverRuntime.Backend;
+                if (backend is null || !backend.IsInitialized)
+                {
+                    _cachedDirectEcSupport = null;
+                    _cachedDirectEcBackend = null;
+                    return false;
+                }
+                lock (_directEcGate)
+                {
+                    if (_cachedDirectEcSupport.HasValue && ReferenceEquals(_cachedDirectEcBackend, backend))
+                        return _cachedDirectEcSupport.Value;
+                    bool supported = PreySense.Mode.NativeEcFanTableController.IsSupportedHardware(
+                        backend, _wmi.GetSystemIdentity(), out _);
+                    _cachedDirectEcBackend = backend;
+                    _cachedDirectEcSupport = supported;
+                    return supported;
+                }
+            }
+        }
+
+        public string ActiveFanBoostTransport => _activeFanBoostTransport;
+        public long WmiFanSpeedCallCount => _wmi.WmiFanSpeedCallCount;
+        public long DirectEcBoostCallCount => _wmi.DirectEcBoostCallCount;
+
+        public bool IsWmiFanBoostSupported => _wmi.IsWmiFanBoostSupported;
+
+        public bool SetWmiFanBoost(byte cpu, byte gpu)
+        {
+            if (!IsWmiFanBoostSupported) return false;
+            _activeFanBoostTransport = "WMI Boost";
+            return _wmi.SetFanControl(2, cpu, gpu);
+        }
+
+        public bool SetFanSpeeds(byte cpuPercentage, byte gpuPercentage)
+        {
+            byte cpu = (byte)Math.Clamp((int)cpuPercentage, 0, 100);
+            byte gpu = (byte)Math.Clamp((int)gpuPercentage, 0, 100);
+            if (IsDirectEcBoostSupported)
+            {
+                var backend = PreySense.Core.Hardware.CpuDriverRuntime.Backend;
+                lock (_directEcGate)
+                {
+                    bool entered = _wmi.EnsureCustomFanBehavior();
+                    if (entered
+                        && backend is not null
+                        && backend.TryReadIteEcXramByte(0x0564, out byte flags, out _)
+                        && (flags & 0x30) == 0x30)
+                    {
+                        bool hasCached = _wmi.TryGetLastCustomSpeeds(out int lastCpu, out int lastGpu);
+                        bool cpuOk = (hasCached && lastCpu == cpu) || backend.WritePhysicalByte(0xFE800549, cpu);
+                        bool gpuOk = (hasCached && lastGpu == gpu) || backend.WritePhysicalByte(0xFE80054A, gpu);
+                        if (cpuOk && gpuOk)
+                        {
+                            _wmi.NoteDirectFanSpeeds(cpu, gpu);
+                            _activeFanBoostTransport = "Direct EC Boost (ERAM)";
+                            return true;
+                        }
+                    }
+                    // Direct EC path failed or firmware exited Custom bits; invalidate cached WMI state before fallback.
+                    _wmi.InvalidateFanTargets();
+                }
+            }
+            _activeFanBoostTransport = "WMI Boost";
+            return _wmi.SetFanControl(2, cpu, gpu);
+        }
+
+        public void InvalidateFanTargets() => _wmi.InvalidateFanTargets();
+        public FanReferenceIdentity GetFanReferenceIdentity() => _wmi.GetSystemIdentity();
+        public bool IsCoolBoostSupported => _wmi.ProbeCoolBoostSupport();
+        public bool? GetCoolBoostEnabled() => _wmi.GetCoolBoostEnabled();
+        public bool SetCoolBoostEnabled(bool enabled) => _wmi.SetCoolBoostEnabled(enabled);
+        public bool IsNativeFanTableSupported => IsDirectEcBoostSupported || _wmi.ProbeNativeFanTableSupport();
+
+        public bool TryReadNativeFanStage(out int stage)
+        {
+            stage = -1;
+            if (!PreySense.Core.Hardware.EcDiagnosticsReader.TryReadThermalTelemetryEram(
+                    PreySense.Core.Hardware.CpuDriverRuntime.Backend,
+                    GetSystemModelCached(),
+                    out var thermal) ||
+                thermal.FanStage is not int rawStage)
+                return false;
+            stage = rawStage;
+            return true;
+        }
+
+        public bool TryApplyNativeEcFanTable(byte wmiMode, ReadOnlySpan<byte> table132, out string detail)
+        {
+            byte? expectedFanm = wmiMode switch { 5 => (byte)0, 4 => (byte)1, 1 => (byte)2, 0 => (byte)3, 6 => (byte)4, _ => null };
+            if (expectedFanm is not byte fanm)
+            {
+                detail = $"Unsupported WMI mode 0x{wmiMode:X2} for native EC fan table.";
+                return false;
+            }
+            return PreySense.Mode.NativeEcFanTableController.TryApplyNativeTable(
+                PreySense.Core.Hardware.CpuDriverRuntime.Backend,
+                _wmi.GetSystemIdentity(),
+                fanm,
+                table132,
+                out detail);
+        }
+
+        public bool TryRestoreNativeEcFactoryTable(byte wmiMode, int variantBit, out string detail) =>
+            PreySense.Mode.NativeEcFanTableController.TryRestoreFactoryTableForActiveMode(
+                PreySense.Core.Hardware.CpuDriverRuntime.Backend,
+                _wmi.GetSystemIdentity(),
+                variantBit,
+                out detail);
+        public bool TryReadLiveEcFanTable(byte wmiMode, int variantBit, out PreySense.Mode.FactoryFanTable? table, out string? sourceDetail)
+        {
+            table = null;
+            sourceDetail = null;
+            var backend = PreySense.Core.Hardware.CpuDriverRuntime.Backend;
+            if (backend is null || !backend.IsInitialized)
+                return false;
+
+            int? expectedEcMode = wmiMode switch
+            {
+                5 => 0,
+                4 => 1,
+                1 => 2,
+                0 => 3,
+                6 => 4,
+                _ => null
+            };
+            if (expectedEcMode is null)
+                return false;
+
+            byte[] first = new byte[132];
+            byte[] second = new byte[132];
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                if (!TryGetPowerMode(out byte modeBefore) || modeBefore != wmiMode)
+                {
+                    sourceDetail = $"WMI mode mismatch before read (requested=0x{wmiMode:X2}).";
+                    return false;
+                }
+                if (!backend.TryReadIteEcXramByte(0x0554, out byte ecModeBefore, out string ecDetail) || ecModeBefore != expectedEcMode.Value)
+                {
+                    sourceDetail = $"EC FANM mismatch before read (expected={expectedEcMode.Value}, actual={ecModeBefore}; {ecDetail}).";
+                    return false;
+                }
+
+                if (!backend.TryReadIteEcXramBytes(0x0800, first, out string d1) ||
+                    !backend.TryReadIteEcXramBytes(0x0800, second, out _))
+                {
+                    sourceDetail = d1;
+                    return false;
+                }
+
+                if (!TryGetPowerMode(out byte modeAfter) || modeAfter != wmiMode ||
+                    !backend.TryReadIteEcXramByte(0x0554, out byte ecModeAfter, out _) || ecModeAfter != expectedEcMode.Value)
+                {
+                    continue;
+                }
+
+                if (first.AsSpan().SequenceEqual(second))
+                {
+                    if (PreySense.Mode.FactoryFanReference.TryDecodeLiveXramTable(first, wmiMode, variantBit, out table, out string? decodeError))
+                    {
+                        sourceDetail = $"{d1} FANM={ecModeAfter} XRAM[0x0800..0x0883]";
+                        return true;
+                    }
+                    sourceDetail = decodeError;
+                    return false;
+                }
+            }
+
+            sourceDetail = "EC XRAM[0x0800..0x0883] did not stabilize for the requested mode.";
+            return false;
+        }
+        public bool TryReadEcFanTableVariant(out int variantBit, out string? sourceDetail)
+        {
+            variantBit = 0;
+            sourceDetail = null;
+            var backend = PreySense.Core.Hardware.CpuDriverRuntime.Backend;
+            if (backend is null || !backend.IsInitialized)
+                return false;
+            if (!backend.TryReadIteEcXramByte(0x054E, out byte raw, out string detail))
+            {
+                sourceDetail = detail;
+                return false;
+            }
+            variantBit = raw & 0x01;
+            sourceDetail = detail;
+            return true;
+        }
+
+        public int GetBatteryChargeLimit()
+        {
+            return BatteryControl.GetBatteryLimit();
+        }
+
+        public bool SetBatteryChargeLimit(int limitMode)
+        {
+            return BatteryControl.SetBatteryLimit(_wmi, limitMode);
+        }
+
+        public int? GetGpuMuxMode()
+        {
+            return _wmi.GetGpuMuxModeWmi();
+        }
+
+        public bool SetGpuMuxMode(int muxMode)
+        {
+            return _wmi.SetGpuMuxMode(muxMode);
+        }
+
+        public bool IsBiosDiscreteGpuActive
+        {
+            get
+            {
+                // BIOS dGPU only keeps the iGPU device node, but Windows reports it Off Line.
+                return DeviceHelper.IsDiscreteGpuOnlyDisplay();
+            }
+        }
+
+        public bool IsDdsAvailable => NvidiaDdsService.Instance.IsAvailable;
+        public bool IsNvidiaGpuAwake() => DeviceHelper.GetDisplayDevicePowerState("VEN_10DE") == 1;
+        public bool IsDdsSupported() => NvidiaDdsService.Instance.IsDdsSupported();
+        public DdsStatus? GetDdsStatus() => NvidiaDdsService.Instance.GetStatus();
+        public bool HasDdsBlockers() => NvidiaDdsService.Instance.HasBlockingApps();
+        public (bool Success, string Message) SetDdsMode(DdsDisplayMode mode) => NvidiaDdsService.Instance.SetMode(mode);
+
+        public IReadOnlyList<byte> GetSupportedPowerModes() => _wmi.GetSupportedPowerModes();
+        public bool IsPowerModeSupported(byte mode) => _wmi.GetSupportedPowerModes().Contains(mode);
+
+        public CapabilitySupportState KeyboardLightingCapabilityState
+        {
+            get
+            {
+                if (_lightingDiscoveryCompleted)
+                    return _isRgbAvailable ? CapabilitySupportState.Supported : CapabilitySupportState.Unsupported;
+                return _lightingDiscoveryStarted ? CapabilitySupportState.Detecting : CapabilitySupportState.Unknown;
+            }
+        }
+
+        public IReadOnlyList<LightingDeviceInfo> CachedLightingDevices => _wmi.OemLighting.CachedDevices;
+
+        public Task EnsureLightingCapabilitiesDiscoveredAsync(CancellationToken cancellationToken = default)
+        {
+            Task discoveryTask;
+            lock (_lightingDiscoveryGate)
+            {
+                if (_lightingDiscoveryCompleted)
+                    return Task.CompletedTask;
+
+                _lightingDiscoveryStarted = true;
+                _lightingDiscoveryTask ??= Task.Run(() =>
+                {
+                    try
+                    {
+                        _ = _wmi.OemLighting.Discover();
+                        _isRgbAvailable = _wmi.IsEnekRgbAvailable || _wmi.OemLighting.HasCachedKeyboard;
+                    }
+                    finally
+                    {
+                        _lightingDiscoveryCompleted = true;
+                        CapabilitiesChanged?.Invoke(this, EventArgs.Empty);
+                    }
+                });
+                discoveryTask = _lightingDiscoveryTask;
+            }
+
+            return cancellationToken.CanBeCanceled ? discoveryTask.WaitAsync(cancellationToken) : discoveryTask;
+        }
+
+        public bool IsRgbAvailable => _lightingDiscoveryCompleted ? _isRgbAvailable : (_wmi.IsEnekRgbAvailable || _wmi.OemLighting.HasKeyboard);
+        public System.Collections.Generic.IReadOnlyList<LightingDeviceInfo> DiscoverLightingDevices(bool refresh = false) =>
+            _wmi.OemLighting.Discover(refresh: refresh);
+        public int? TryGetLightingDeviceBrightness(string deviceId) =>
+            _wmi.OemLighting.TryGetDeviceBrightness(deviceId);
+        public void ApplyLightingDevice(string deviceId, PreySense.Core.Configuration.DeviceLightingConfig settings)
+        {
+            if (_wmi.OemLighting.Discover().Any(d => d.Id == deviceId && d.Kind == "Keyboard") && _lightingEngine.IsValueCreated)
+                LightingEngine.StopAndWait();
+            // The view model already resolved the shared palette for the confirmed mode.
+            // Reading firmware again here can return the previous mode during a transition.
+            _wmi.ApplyLightingDevice(deviceId, settings);
+        }
+
+        public void SetRgbAllZones(Color z1, Color z2, Color z3, Color z4) =>
+            SetRgbAllZones(z1, z2, z3, z4, _wmi.Brightness);
+
+        public void SetRgbAllZones(Color z1, Color z2, Color z3, Color z4, byte brightness)
+        {
+            LightingEngine.StopAndWait();
+            _wmi.SetZoneColors([z1, z2, z3, z4], brightness);
+        }
+
+        public void SetRgbHardwareEffect(int mode, byte r, byte g, byte b, byte brightness, byte speed, byte direction)
+        {
+            LightingEngine.StopAndWait();
+            _wmi.SetRgbMode(mode, r, g, b, brightness, speed, direction);
+        }
+
+        public bool IsCoverLightingAvailable => _wmi.IsCoverLogoHidAvailable;
+        public void SetCoverLogoLighting(int mode, Color color, byte brightness, byte speed, bool enabled = true)
+        {
+            _wmi.SetLogoLighting(mode, color.R, color.G, color.B, brightness, speed, enabled);
+        }
+
+        // WMI / platform system controls
+        public bool TryGetLcdOverdrive(out bool enabled) => _wmi.TryGetLcdOverdrive(out enabled);
+        public bool SetLcdOverdrive(bool enable)
+        {
+            return _wmi.SetLcdOverdrive(enable);
+        }
+
+        public string BacklightTimeoutOwner =>
+            _kbdTimeoutSeconds <= 0
+                ? "Always On"
+                : (_lightingEngine.IsValueCreated && LightingEngine.IsRunning ? "Software" : "Firmware");
+
+        public void SetKbdBacklightTimeoutSeconds(int seconds)
+        {
+            _kbdTimeoutSeconds = Math.Max(0, seconds);
+            if (_lightingEngine.IsValueCreated)
+                LightingEngine.SetIdleTimeoutSeconds(_kbdTimeoutSeconds);
+            _wmi.SetLedTimeoutSeconds(_kbdTimeoutSeconds);
+        }
+
+        public bool TryGetKeyboardBacklightStatus(out PreySense.Core.Hardware.AcerEcHidBacklight.Status status) =>
+            _wmi.TryGetEcHidKeyboardStatus(out status);
+
+        public void NoteKeyboardBrightness(byte brightness) => _wmi.NoteBrightness(brightness);
+
+        public int GetUsbChargingLevel() => _wmi.GetUsbChargingLevel();
+        public void SetUsbChargingLevel(int percent) => _wmi.SetUsbChargingLevel(percent);
+
+        public int GetDisplayRefreshRate() => DisplayManager.GetCurrentRefreshRate();
+        public bool SetDisplayRefreshRate(int hz) => DisplayManager.SetRefreshRate(hz);
+        public System.Collections.Generic.List<int> GetSupportedRefreshRates() => DisplayManager.GetSupportedRefreshRates();
+
+
+
+
+        public void Dispose()
+        {
+            if (_lightingEngine.IsValueCreated)
+                _lightingEngine.Value.Dispose();
+            _batteryPowerReader.Dispose();
+            _wmi.Dispose();
+            TelemetryCoordinator.Reset();
+            GC.SuppressFinalize(this);
+        }
+    }
+}
