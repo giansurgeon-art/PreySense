@@ -182,6 +182,7 @@ namespace PreySense.Frontend.Services
         }
         NvidiaGpuControl.Metrics ITelemetrySources.ReadGpu(TelemetryMetrics metrics)
         {
+            if (DiagSwitches.Has("gpu")) return default;
             // Passive CM_POWER_DATA before Shared/NVAPI: keep ConfirmedAsleep semantics and avoid
             // constructing the GPU client (which would enumerate PhysicalGPUs) while D1–D3.
             int? displayPower = DeviceHelper.GetDisplayDevicePowerState("VEN_10DE");
